@@ -26,6 +26,7 @@ namespace DriverBackupTool
         public bool NoElevate = false;
         public bool AutoClose = false;
         public bool AutoTarget = false;
+        public bool OutExact = false;
         public TargetOption SelectedTarget = null;
 
         public static Options Parse(string[] args)
@@ -39,6 +40,16 @@ namespace DriverBackupTool
 
                 if (lower == "--out" && i + 1 < args.Length) o.OutDir = args[++i];
                 else if (lower.StartsWith("--out=")) o.OutDir = key.Substring(6);
+                else if (lower == "--out-exact" && i + 1 < args.Length && !args[i + 1].StartsWith("--"))
+                {
+                    o.OutDir = args[++i];
+                    o.OutExact = true;
+                }
+                else if (lower.StartsWith("--out-exact="))
+                {
+                    o.OutDir = key.Substring(12);
+                    o.OutExact = true;
+                }
                 else if (lower == "--desktop" && i + 1 < args.Length) o.DesktopDir = args[++i];
                 else if (lower.StartsWith("--desktop=")) o.DesktopDir = key.Substring(10);
                 else if (lower == "--dry-run") o.DryRun = true;
@@ -47,6 +58,7 @@ namespace DriverBackupTool
                 else if (lower == "--no-elevate") o.NoElevate = true;
                 else if (lower == "--auto-close") o.AutoClose = true;
                 else if (lower == "--auto-target") o.AutoTarget = true;
+                else if (lower == "--out-exact") o.OutExact = true;
             }
             return o;
         }
@@ -62,6 +74,7 @@ namespace DriverBackupTool
             if (NoElevate) sb.Append("--no-elevate ");
             if (AutoClose) sb.Append("--auto-close ");
             if (AutoTarget) sb.Append("--auto-target ");
+            if (OutExact) sb.Append("--out-exact ");
             return sb.ToString();
         }
     }
@@ -71,10 +84,11 @@ namespace DriverBackupTool
     // =====================================================================
     internal static class Program
     {
-        internal const string Version = "1.1.0";
+        internal const string Version = "1.2.0";
+        internal static volatile int LastExitCode = 0;
 
         [STAThread]
-        internal static void Main(string[] args)
+        internal static int Main(string[] args)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -93,7 +107,7 @@ namespace DriverBackupTool
                     psi.UseShellExecute = true;
                     psi.WorkingDirectory = Path.GetDirectoryName(Application.ExecutablePath);
                     Process.Start(psi);
-                    return;
+                    return 0;
                 }
                 catch (Exception)
                 {
@@ -102,6 +116,7 @@ namespace DriverBackupTool
             }
 
             Application.Run(new MainForm(opt, admin));
+            return LastExitCode;
         }
 
         internal static bool IsAdministrator()
@@ -178,7 +193,7 @@ namespace DriverBackupTool
             Font uiFont = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             Font titleFont = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Point);
 
-            Text = "驱动备份工具 v1.1";
+            Text = "驱动备份工具 v1.2";
             ClientSize = new Size(820, 560);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -204,7 +219,7 @@ namespace DriverBackupTool
 
             Label tagline = new Label();
             tagline.AutoSize = true;
-            tagline.Text = "v1.1  ·  可选择目标盘  ·  备份本机全部第三方驱动";
+            tagline.Text = "v1.2  ·  可选择目标盘  ·  备份本机全部第三方驱动";
             tagline.ForeColor = Color.FromArgb(120, 132, 150);
             tagline.Location = new Point(182, 24);
             tagline.UseMnemonic = false;
@@ -339,6 +354,7 @@ namespace DriverBackupTool
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK)
                 {
+                    Program.LastExitCode = 3;
                     Close();
                     return;
                 }
@@ -486,6 +502,11 @@ namespace DriverBackupTool
 
         internal void Finish(bool success, bool partial, string destination, bool canceled)
         {
+            if (canceled) Program.LastExitCode = 3;
+            else if (success) Program.LastExitCode = 0;
+            else if (partial) Program.LastExitCode = 2;
+            else Program.LastExitCode = 1;
+
             _finished = true;
             _lastDest = destination;
             _pollActive = false;
@@ -1004,6 +1025,7 @@ namespace DriverBackupTool
         private readonly Options _opt;
         private readonly bool _isAdmin;
         private readonly MainForm _ui;
+        private bool _artifactsCriticalFailed;
 
         internal BackupEngine(Options opt, bool isAdmin, MainForm ui)
         {
@@ -1069,11 +1091,23 @@ namespace DriverBackupTool
                 List<PublishedPackage> packages = Util.ParsePublishedPackages(enumText);
                 int enumPackages = packages.Count;
                 if (enumPackages == 0) enumPackages = Util.CountPublishedPackages(enumText);
-                _ui.Log("系统驱动库中已发布驱动包 " + enumPackages + " 个。");
-                if (enumResult.ExitCode != 0)
+                bool enumerationFailed = enumResult.ExitCode != 0;
+                string enumerationError = null;
+                if (enumerationFailed)
                 {
-                    _ui.Log("读取驱动包列表返回退出码 " + enumResult.ExitCode + "，继续备份。");
+                    string details = enumResult.Errors.ToString().Trim();
+                    if (details.Length > 600) details = details.Substring(0, 600) + "…";
+                    enumerationError = "pnputil /enum-drivers 退出码 " + enumResult.ExitCode
+                        + (string.IsNullOrEmpty(details) ? "" : "：" + details);
+                    _ui.Log("读取驱动包列表失败：" + enumerationError);
+                    if (enumPackages == 0)
+                    {
+                        throw new IOException("无法读取本机驱动库，不能确认是否已备份全部驱动。"
+                            + "请检查 pnputil 是否可用、程序是否有管理员权限后重试。");
+                    }
+                    _ui.Log("警告：驱动包枚举结果可能不完整，本次备份将标记为不完整。");
                 }
+                _ui.Log("系统驱动库中已发布驱动包 " + enumPackages + " 个。");
                 if (enumResult.Output.Length > 0)
                 {
                     WriteTextFile(Path.Combine(dest, "驱动列表-原始.txt"), enumText, Util.Utf8Bom);
@@ -1129,6 +1163,12 @@ namespace DriverBackupTool
                     {
                         _ui.Log("已跳过 " + skippedPackages + " 个系统内置或打印机类驱动包（pnputil 不支持导出），不影响其余驱动。");
                     }
+                    if (enumerationFailed)
+                    {
+                        partial = true;
+                        _ui.Log("警告：驱动包枚举不完整，无法确认是否覆盖本机全部驱动包。");
+                        _ui.SetStatus("备份不完整，请查看日志");
+                    }
                     if (failedPackages > 0 || notAttemptedPackages > 0 || spaceAborted)
                     {
                         partial = true;
@@ -1157,6 +1197,7 @@ namespace DriverBackupTool
 
                 // 4) 生成报告、清单与恢复脚本
                 _ui.SetStatus("正在生成报告、设备清单和恢复脚本…");
+                if (exportFailed) partial = false; // 一个包都没导出时，“失败”优先于“不完整”。
                 BackupSummary summary = new BackupSummary();
                 summary.Destination = dest;
                 summary.TargetKind = target.Kind;
@@ -1174,6 +1215,8 @@ namespace DriverBackupTool
                 summary.ThirdPartyDevices = Util.CountThirdParty(devices);
                 summary.DryRun = _opt.DryRun;
                 summary.ExportFailed = exportFailed;
+                summary.EnumerationOk = !enumerationFailed;
+                summary.EnumerationError = enumerationError;
                 summary.StartedAt = startedAt;
                 summary.Elapsed = watch.Elapsed;
                 summary.IsAdmin = _isAdmin;
@@ -1183,6 +1226,12 @@ namespace DriverBackupTool
 
                 int written = WriteArtifacts(dest, summary, devices);
                 _ui.Log("已生成报告、设备清单与恢复脚本（" + written + " 个文件）。");
+                if (_artifactsCriticalFailed)
+                {
+                    partial = !exportFailed;
+                    _ui.Log("错误：完整性状态文件或完整标记写入失败，本次备份不能视为完整。");
+                    _ui.SetStatus("备份不完整：完整性标记写入失败");
+                }
 
                 watch.Stop();
                 _ui.SetProgressMarquee(false);
@@ -1321,7 +1370,20 @@ namespace DriverBackupTool
                 {
                     throw new IOException("无法创建指定目录：" + full, ex);
                 }
-                return new BackupTarget { Folder = full, Kind = "指定目录", Detail = full };
+
+                if (_opt.OutExact)
+                {
+                    if (Directory.GetFileSystemEntries(full).Length > 0)
+                    {
+                        throw new IOException("--out-exact 要求目标目录为空，避免与旧备份混在一起：" + full);
+                    }
+                    ProbeWritable(full);
+                    _ui.Log("使用精确输出目录（--out-exact）：" + full);
+                    return new BackupTarget { Folder = full, Kind = "指定目录（精确）", Detail = full };
+                }
+
+                string folder = CreateBackupFolder(full);
+                return new BackupTarget { Folder = folder, Kind = "指定目录", Detail = full };
             }
 
             return ResolveAutoTarget();
@@ -1634,10 +1696,39 @@ namespace DriverBackupTool
             Directory.CreateDirectory(candidate);
 
             // 实际写入一个临时文件，确认目标目录可写（部分 U 盘有写保护）。
-            string probe = Path.Combine(candidate, ".write-test");
-            File.WriteAllText(probe, "ok");
-            File.Delete(probe);
+            try
+            {
+                ProbeWritable(candidate);
+            }
+            catch (Exception)
+            {
+                TryDeleteDirectory(candidate);
+                throw;
+            }
             return candidate;
+        }
+
+        private void ProbeWritable(string folder)
+        {
+            string probe = Path.Combine(folder, ".write-test");
+            try
+            {
+                File.WriteAllText(probe, "ok");
+            }
+            catch (Exception ex)
+            {
+                throw new IOException("目标目录不可写：" + folder + "：" + ex.Message, ex);
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(probe)) File.Delete(probe);
+                }
+                catch (Exception)
+                {
+                }
+            }
         }
 
         // ---------------------------------------------------------------
@@ -2014,30 +2105,75 @@ namespace DriverBackupTool
         private int WriteArtifacts(string dest, BackupSummary summary, List<DeviceRow> devices)
         {
             int written = 0;
+            _artifactsCriticalFailed = false;
 
             if (WriteTextFile(Path.Combine(dest, "备份说明.txt"), BuildReadme(summary), Util.Utf8Bom)) written++;
             if (WriteTextFile(Path.Combine(dest, "设备驱动清单.csv"), BuildCsv(devices), Util.Utf8Bom)) written++;
             if (WriteTextFile(Path.Combine(dest, "驱动备份报告.html"), BuildHtml(summary, devices), Util.Utf8Bom)) written++;
             if (WriteTextFile(Path.Combine(dest, "恢复驱动.bat"), BuildRestoreBat(), Encoding.ASCII)) written++;
             if (WriteTextFile(Path.Combine(dest, "恢复驱动.ps1"), BuildRestorePs1(), Util.Utf8Bom)) written++;
-            if (WriteTextFile(Path.Combine(dest, "backup-status.json"), BuildStatusJson(summary), Util.Utf8Bom)) written++;
 
+            string statusPath = Path.Combine(dest, "backup-status.json");
+            string flagPath = Path.Combine(dest, "backup-complete.flag");
+            string noticePath = Path.Combine(dest, "备份不完整.txt");
             bool complete = !summary.DryRun && !summary.ExportFailed && !summary.Partial;
+
             if (complete)
             {
-                if (WriteTextFile(Path.Combine(dest, "backup-complete.flag"), BuildCompleteMarker(summary), Util.Utf8Bom)) written++;
-                string oldNotice = Path.Combine(dest, "备份不完整.txt");
-                if (File.Exists(oldNotice)) File.Delete(oldNotice);
+                // 先写标记，再写状态；任一失败都不能留下“完整”的假象。
+                if (!WriteTextFile(flagPath, BuildCompleteMarker(summary), Util.Utf8Bom))
+                {
+                    _artifactsCriticalFailed = true;
+                    WriteInterruptedNotice(dest, "无法写入完整备份标记");
+                    return written;
+                }
+                written++;
+
+                if (!WriteTextFile(statusPath, BuildStatusJson(summary), Util.Utf8Bom))
+                {
+                    _artifactsCriticalFailed = true;
+                    TryDeleteFile(flagPath);
+                    TryDeleteFile(statusPath);
+                    WriteInterruptedNotice(dest, "无法写入 backup-status.json");
+                    return written;
+                }
+                written++;
+
+                TryDeleteFile(noticePath);
             }
-            else if (!summary.DryRun)
+            else
             {
-                WriteInterruptedNotice(dest, summary.ExportFailed
-                    ? "未能导出任何驱动包"
-                    : (summary.SpaceAborted ? "目标盘空间不足，导出被提前停止"
-                        : "部分驱动包导出失败或未尝试"));
+                if (!WriteTextFile(statusPath, BuildStatusJson(summary), Util.Utf8Bom))
+                {
+                    _artifactsCriticalFailed = true;
+                    TryDeleteFile(statusPath);
+                }
+                else
+                {
+                    written++;
+                }
+
+                if (!summary.DryRun)
+                {
+                    WriteInterruptedNotice(dest, summary.ExportFailed
+                        ? "未能导出任何驱动包"
+                        : (summary.SpaceAborted ? "目标盘空间不足，导出被提前停止"
+                            : "部分驱动包导出失败或未尝试"));
+                }
             }
 
             return written;
+        }
+
+        private void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(path) && File.Exists(path)) File.Delete(path);
+            }
+            catch (Exception)
+            {
+            }
         }
 
         private string BuildStatusJson(BackupSummary summary)
@@ -2054,6 +2190,8 @@ namespace DriverBackupTool
             sb.AppendLine("  \"dryRun\": " + (summary.DryRun ? "true" : "false") + ",");
             sb.AppendLine("  \"isAdmin\": " + (summary.IsAdmin ? "true" : "false") + ",");
             sb.AppendLine("  \"enumPackages\": " + summary.EnumPackages.ToString(CultureInfo.InvariantCulture) + ",");
+            sb.AppendLine("  \"enumerationOk\": " + (summary.EnumerationOk ? "true" : "false") + ",");
+            sb.AppendLine("  \"enumerationError\": \"" + Util.JsonEscape(summary.EnumerationError ?? "") + "\",");
             sb.AppendLine("  \"exportedPackages\": " + summary.ExportedPackages.ToString(CultureInfo.InvariantCulture) + ",");
             sb.AppendLine("  \"skippedPackages\": " + summary.SkippedPackages.ToString(CultureInfo.InvariantCulture) + ",");
             sb.AppendLine("  \"failedPackages\": " + summary.FailedPackages.ToString(CultureInfo.InvariantCulture) + ",");
@@ -2126,6 +2264,11 @@ namespace DriverBackupTool
                 : (summary.Partial || summary.ExportFailed
                     ? "不完整（存在失败/未尝试/空间不足的驱动包）"
                     : "完整（已写入 backup-complete.flag）")));
+            if (!summary.EnumerationOk)
+            {
+                sb.AppendLine("警告：读取驱动库时枚举失败，无法确认是否覆盖全部驱动包。"
+                    + (string.IsNullOrEmpty(summary.EnumerationError) ? "" : "（" + summary.EnumerationError + "）"));
+            }
             sb.AppendLine("占用空间：" + Util.FormatSize(summary.TotalBytes));
             sb.AppendLine("备份模式：" + (summary.DryRun ? "演练模式（未实际导出驱动）"
                 : (summary.Partial || summary.ExportFailed ? "不完整备份" : "完整备份")));
@@ -2276,6 +2419,12 @@ namespace DriverBackupTool
             AppendMetaRow(h, "备份用时", Util.FormatDuration(summary.Elapsed));
             h.AppendLine("</table>");
 
+            if (!summary.EnumerationOk)
+            {
+                h.AppendLine("<div class=\"note\">读取驱动库时枚举失败，无法确认是否覆盖全部驱动包。"
+                    + (string.IsNullOrEmpty(summary.EnumerationError) ? ""
+                        : "详情：" + Util.HtmlEscape(summary.EnumerationError)) + "</div>");
+            }
             if (!summary.DryRun && summary.SkippedPackages > 0)
             {
                 h.AppendLine("<div class=\"note\">有 " + summary.SkippedPackages
@@ -3085,6 +3234,8 @@ namespace DriverBackupTool
         public int NotAttemptedPackages;
         public bool Partial;
         public bool SpaceAborted;
+        public bool EnumerationOk = true;
+        public string EnumerationError;
         public List<ExportOutcome> Outcomes = new List<ExportOutcome>();
         public long TotalBytes;
         public int DeviceCount;
