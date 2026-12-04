@@ -1,0 +1,14 @@
+# 测试/构建产物
+test-bin/
+test-out/
+test-desktop/
+test-desktop-final/
+e2e-out/
+e2e2-out/
+*.user
+*.suo
+.vs/
+
+# 本地临时文件
+*.tmp
+*.bak
